@@ -439,10 +439,43 @@ def day_report(chat_id: int, day: str) -> list[sqlite3.Row]:
         )
 
 
-def month_report(chat_id: int, year: int, month: int) -> list[sqlite3.Row]:
+def expense_rows(year: int, month: int) -> list[sqlite3.Row]:
     prefix = f"{year:04d}-{month:02d}"
+    paths = [
+        BASE / "data" / "expenses.db",
+        BASE / "expenses.db",
+        Path("/app/data/expenses.db"),
+        Path("/data/expenses.db"),
+    ]
+    found = []
+    for path in paths:
+        if not path.exists():
+            continue
+        try:
+            with sqlite3.connect(path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """
+                    SELECT expense_date AS paid_on,
+                           COALESCE(NULLIF(description, ''), category, 'Чек') AS client,
+                           amount,
+                           id
+                    FROM expenses
+                    WHERE expense_date LIKE ?
+                    ORDER BY expense_date, id
+                    """,
+                    (f"{prefix}%",),
+                ).fetchall()
+            found.extend(rows)
+        except sqlite3.Error:
+            continue
+    return found
+
+
+def year_report(chat_id: int, year: int) -> list[sqlite3.Row]:
+    prefix = f"{year:04d}-"
     with db() as conn:
-        return list(
+        rows = list(
             conn.execute(
                 """
                 SELECT paid_on, client, amount, id
@@ -453,6 +486,31 @@ def month_report(chat_id: int, year: int, month: int) -> list[sqlite3.Row]:
                 (chat_id, f"{prefix}%"),
             )
         )
+    if rows:
+        return rows
+    found = []
+    for month in range(1, 13):
+        found.extend(expense_rows(year, month))
+    return found
+
+
+def month_report(chat_id: int, year: int, month: int) -> list[sqlite3.Row]:
+    prefix = f"{year:04d}-{month:02d}"
+    with db() as conn:
+        rows = list(
+            conn.execute(
+                """
+                SELECT paid_on, client, amount, id
+                FROM payments
+                WHERE chat_id = ? AND paid_on LIKE ?
+                ORDER BY paid_on, id
+                """,
+                (chat_id, f"{prefix}%"),
+            )
+        )
+    if rows:
+        return rows
+    return expense_rows(year, month)
 
 
 def client_report(chat_id: int, name: str) -> list[sqlite3.Row]:
@@ -496,7 +554,7 @@ def delete_last(chat_id: int) -> sqlite3.Row | None:
 
 def format_rows(rows: list[sqlite3.Row], title: str) -> str:
     if not rows:
-        return f"{title}\nПока пусто."
+        return f"{title}\nЗаписей нет. Чеки с фото в эту базу не попали."
     lines = [title, ""]
     total = 0.0
     by_client: dict[str, list[sqlite3.Row]] = {}
@@ -605,8 +663,10 @@ HELP = """Касса группы
 Команды:
 /отчет — этот месяц
 /отчет 09.2026 — другой месяц
+/отчет 2025 — весь год
 /клиент Иван
 /excel — таблица за месяц
+/excel 2025 — таблица за год
 /удалить — последняя запись
 /удалить 30001 — по номеру чека
 /телефон Иван 0501234567
@@ -648,63 +708,84 @@ def main() -> None:
     def start(message: telebot.types.Message) -> None:
         bot.reply_to(message, HELP)
 
+    def send_report(message: telebot.types.Message, raw: str = "") -> None:
+        try:
+            now = datetime.now()
+            raw = (raw or "").strip().lstrip("/").replace("отчёт", "").replace("отчет", "").replace("report", "").strip().replace("/", ".")
+            if not raw:
+                year, month = now.year, now.month
+                rows = month_report(chat_id(message), year, month)
+                bot.reply_to(message, format_rows(rows, f"Отчёт за {month:02d}.{year}"))
+                return
+            day = parse_date(raw)
+            bits = raw.split(".")
+            if day and len(bits) == 3:
+                rows = day_report(chat_id(message), day.strftime("%Y-%m-%d"))
+                bot.reply_to(message, format_rows(rows, f"Отчёт за {day.strftime('%d.%m.%Y')}"))
+                return
+            if len(bits) == 2 and bits[0].isdigit() and bits[1].isdigit() and int(bits[0]) <= 12:
+                month, year = int(bits[0]), int(bits[1])
+                if year < 100:
+                    year += 2000
+                rows = month_report(chat_id(message), year, month)
+                bot.reply_to(message, format_rows(rows, f"Отчёт за {month:02d}.{year}"))
+                return
+            year_raw = raw.replace("год", "").strip()
+            if year_raw.isdigit() and len(year_raw) in (2, 4):
+                year = int(year_raw)
+                if year < 100:
+                    year += 2000
+                rows = year_report(chat_id(message), year)
+                bot.reply_to(message, format_rows(rows, f"Отчёт за {year}"))
+                return
+            bot.reply_to(message, "Напишите: отчет\nили отчет 09.2026\nили отчет 2025")
+        except Exception as exc:
+            bot.reply_to(message, "Отчёт не собрался: " + str(exc))
+
     @bot.message_handler(commands=["отчет", "отчёт", "report"])
     def report(message: telebot.types.Message) -> None:
         parts = (message.text or "").split(maxsplit=1)
-        now = datetime.now()
-        if len(parts) == 2:
-            raw = parts[1].strip().replace("/", ".")
-            day = parse_date(raw)
-            bits = raw.split(".")
-            if day and len(bits) >= 2 and len(bits[0]) <= 2 and int(bits[0]) > 12 or (
-                day and len(bits) == 3
-            ):
-                rows = day_report(chat_id(message), day.strftime("%Y-%m-%d"))
-                bot.reply_to(
-                    message,
-                    format_rows(rows, f"Отчёт за {day.strftime('%d.%m.%Y')}"),
-                )
-                return
-            try:
-                if len(bits) == 2 and int(bits[0]) <= 12:
-                    month, year = int(bits[0]), int(bits[1])
-                    if year < 100:
-                        year += 2000
-                elif raw.isdigit():
-                    month, year = int(raw), now.year
-                else:
-                    raise ValueError
-            except ValueError:
-                bot.reply_to(message, "Формат: /отчет   /отчет 15.09.2026   /отчет 09.2026")
-                return
-        else:
-            year, month = now.year, now.month
-        rows = month_report(chat_id(message), year, month)
-        bot.reply_to(message, format_rows(rows, f"Отчёт за {month:02d}.{year}"))
+        send_report(message, parts[1] if len(parts) == 2 else "")
+
+    @bot.message_handler(func=lambda m: bool(m.text) and m.text.strip().lower().lstrip("/").startswith(("отчет", "отчёт", "report")))
+    def report_text(message: telebot.types.Message) -> None:
+        send_report(message, message.text or "")
 
     @bot.message_handler(commands=["excel", "таблица"])
     def excel(message: telebot.types.Message) -> None:
         parts = (message.text or "").split(maxsplit=1)
         now = datetime.now()
         year, month = now.year, now.month
+        yearly = False
         if len(parts) == 2:
-            raw = parts[1].strip().replace("/", ".")
+            raw = parts[1].strip().replace("/", ".").replace("год", "").strip()
             try:
-                m, y = raw.split(".", 1)
-                month, year = int(m), int(y)
+                if "." in raw:
+                    m, y = raw.split(".", 1)
+                    month, year = int(m), int(y)
+                else:
+                    year = int(raw)
+                    yearly = True
                 if year < 100:
                     year += 2000
             except ValueError:
-                bot.reply_to(message, "Формат: /excel  или  /excel 09.2026")
+                bot.reply_to(message, "Формат: /excel  или  /excel 09.2026  или  /excel 2025")
                 return
-        rows = month_report(chat_id(message), year, month)
-        path = write_excel(rows, f"kassa_{month:02d}_{year}")
+        if yearly:
+            rows = year_report(chat_id(message), year)
+            title = f"kassa_{year}"
+            caption = f"Отчёт за {year}. Откройте в Excel."
+        else:
+            rows = month_report(chat_id(message), year, month)
+            title = f"kassa_{month:02d}_{year}"
+            caption = "Откройте в Excel. Дата, клиент, сумма, номер чека."
+        path = write_excel(rows, title)
         with path.open("rb") as f:
             bot.send_document(
                 message.chat.id,
                 f,
-                visible_file_name=f"kassa_{month:02d}_{year}.csv",
-                caption="Откройте в Excel. Дата, клиент, сумма, номер чека.",
+                visible_file_name=f"{title}.csv",
+                caption=caption,
                 reply_to_message_id=message.message_id,
             )
 
